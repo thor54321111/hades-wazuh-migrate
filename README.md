@@ -233,7 +233,7 @@ that contains one of each case. The integration is named `sshd` here.
 
 ```text
 $ wazuh5-migrate --rules tests/fixtures/rules --decoders tests/fixtures/decoders --out /tmp/final --integration sshd
-wazuh5-migrate 0.1.4 -> Wazuh 5.0
+wazuh5-migrate 0.1.5 -> Wazuh 5.0
   rules    converted 4, needs manual work 5, unsupported 1, dropped 1
   decoders converted 2, needs manual work 1, unsupported 1, dropped 0
   report   /tmp/final/MIGRATION-REPORT.md
