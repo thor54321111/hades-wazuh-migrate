@@ -329,7 +329,7 @@ metadata:
   author: migrated by wazuh5-migrate
   compatibility:
     - Wazuh 5.0
-check: '$process.name == ''myapp'''
+check: 'regex_match($process.name, ''[mM][yY][aA][pP][pP]'')'
 parse|message:
   - user=<user.name> action=<event.action> from <source.ip>
 ```
