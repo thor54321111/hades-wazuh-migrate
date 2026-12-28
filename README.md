@@ -35,13 +35,25 @@ For rules (`--rules`):
   `<extra_data>`, which is compared with OS_Match as well. Writing the anchor as
   part of a `contains` value produced a rule that could never match, which is
   what a stock 4.x ruleset is full of;
+- keeps the characters that are literal in 4.x literal in Sigma. OS_Match has no
+  wildcards, so `*` and `?` in a `<match>` value mean those two characters; in a
+  Sigma value they are wildcards, so they are escaped as `\*` and `\?`, and the
+  report says which values were escaped. Brackets need no escape in a plain
+  value, and an element that names its own matcher (`<match type="pcre2">`,
+  `<url type="pcre2">`) becomes a `|re` condition instead of being read as
+  OS_Match text, which would turn `(?i)update access record.+allowed` into a
+  string that never matches;
 - translates `<regex>` from OS_Regex to PCRE2 where the mapping is exact: `.` and
   `\.` mean the opposite of each other, `\p` is the punctuation class, `\w` also
-  covers `-` and `@`, and `\s` is only the space. It drops empty alternatives (a
+  covers `-` and `@`, and `\s` is only the space. OS_Regex has no character
+  classes, no `?` quantifier and no repetition braces, so `[`, `]`, `?`, `{` and
+  `}` are escaped: the stock nginx rule's literal `[crit]` used to come out as a
+  class matching one of `c`, `r`, `i`, `t`. It drops empty alternatives (a
   trailing `|` matches every value in PCRE2), turns a pattern with no syntax left
   into `message|contains`, turns a leading `(?i)` into the `re|i` flag, and
   reports the patterns it cannot translate instead of emitting something the
-  Indexer refuses or silently widens;
+  Indexer refuses or silently widens. That includes a second inline group: 5.x
+  refuses `(?:`, `(?=` and `(?<` when the rule is created;
 - checks every emitted regular expression against the Indexer's regex engine,
   which is Java, not Python's `re`. With a Java runtime on the machine each
   pattern is compiled with `java.util.regex`; without one, a documented
@@ -69,7 +81,8 @@ For decoders (`--decoders`):
 
 - converts a 4.x decoder to a 5.x engine decoder (`name: decoder/<name>/0`,
   `parents`, `metadata`, `check`);
-- turns `<program_name>` into `check: $process.name == '...'`;
+- turns `<program_name>` into a `check` on `process.name`, converted the same
+  way as a `<prematch>` (see below), because it is OS_Match too;
 - turns `<regex>` plus `<order>` into a `parse|message` logpar expression, but
   only when the pattern is made of plain capture groups and literal text;
 - uses `<prematch>` as the literal anchor of that expression, and writes it only
@@ -83,6 +96,19 @@ For decoders (`--decoders`):
   literals use an ASCII case-folded check. Fixed OS_Regex digit atoms (`\d`)
   are also kept. More complex patterns or offsets are disabled and reported
   for manual work instead of being emitted as enabled decoders without a filter;
+- converts `<program_name>` the same way. It is OS_Match too, so `^sshd` is an
+  anchored prefix and `a|b` is a choice between two patterns; writing the text
+  into an equality check made the decoder look for the literal `^sshd` and never
+  run, which 59 of the 262 decoders converted from the stock 4.x ruleset did;
+- gives sibling decoders a name of their own. 4.x lets several decoders share a
+  name (stock 4.x ships 59 called `checkpoint-smart1`, one for the header and 58
+  that parse fields out of it) and 5.x refuses two assets with the same name or
+  id at promotion. The first keeps the name and the id every child refers to,
+  the rest become `name-2`, `name-3` and so on, and the report lists each rename;
+- disables a decoder whose parent needs manual work. A disabled decoder cannot
+  be a parent, so such a child is reported, written with `enabled: false`, and
+  attached to the root decoder until its parent is fixed. Stock 4.14 has 84
+  decoders in that position;
 - maps 4.x decoder field names to WCS paths, and uses `_`-prefixed temporary
   fields for names it cannot map. The same `--field-map` file extends this table
   as well as the rule one, so a name in `<order>` can be mapped from the command
@@ -177,6 +203,23 @@ and a custom decoder cannot hang off a standard one. Set it as the space's root
 decoder before promoting, unless the space already has one. The generated
 decoders list it in `parents`, and it is where the syslog header is parsed, so an
 event arrives at a child decoder with `message` and `process.name` already set.
+
+The draft space holds a limited number of assets: **200 rules and 200 decoders by
+default**, 100 integrations, 100 KVDBs and 100 filters. Creating one more returns
+`400 Bad Request`. The limits are the Content Manager settings
+`plugins.content_manager.max_rules` and `max_decoders`, they are dynamic, and they
+can be raised at runtime:
+
+```bash
+curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X PUT "https://127.0.0.1:9200/_cluster/settings" \
+  -H 'Content-Type: application/json' \
+  -d '{"persistent": {"plugins.content_manager.max_rules": 500, "plugins.content_manager.max_decoders": 500}}'
+```
+
+A stock 4.x ruleset is far larger than that, so a full migration goes in batches:
+check the report's counts against the limits before the first import, and promote
+a batch before starting the next one. Setting a limit to `0` blocks new creations
+of that type.
 
 ```bash
 # in CI: fail the build when a new rule needs a human

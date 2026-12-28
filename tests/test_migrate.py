@@ -164,7 +164,9 @@ class FullRunTest(unittest.TestCase):
         self.assertIn("name: decoder/myapp/0", self.decoders_yaml)
         self.assertIn("parse|message:", self.decoders_yaml)
         self.assertIn("user=<user.name> action=<event.action> from <source.ip>", self.decoders_yaml)
-        self.assertIn("check: '$process.name == ''myapp'''", self.decoders_yaml)
+        # <program_name> is OS_Match: an unanchored value is a substring match
+        # that ignores case, not an equality test.
+        self.assertIn("check: 'regex_match($process.name, ''[mM][yY][aA][pP][pP]'')'", self.decoders_yaml)
 
     def test_dropped_grouping_rule_writes_no_document(self):
         self.assertNotIn("100100", self.rules_yaml)
@@ -550,7 +552,8 @@ class SecondReviewFixTest(unittest.TestCase):
     #    the syslog prefix so an event has a message and a program name at all.
     def test_a_decoder_without_a_parent_hangs_off_the_generated_root(self):
         self.assertIn(
-            "parents:\n  - decoder/decoderroot-root/0\ncheck: '$process.name == ''app-top'''",
+            "parents:\n  - decoder/decoderroot-root/0\ncheck: 'regex_match($process.name, "
+            "''[aA][pP][pP]-[tT][oO][pP]'')'",
             self.decoders_yaml,
         )
 
@@ -903,8 +906,208 @@ class PrematchOnlyTest(unittest.TestCase):
         result = self._convert('<program_name>svc</program_name><prematch>^user=</prematch>'
                                r'<regex>^user=(\S+)</regex><order>user</order>')
         self.assertEqual(result.status, "converted")
-        self.assertEqual(result.document["check"], "$process.name == 'svc'")
+        # OS_Match, not a string equality: the value is searched for, ignoring case.
+        self.assertEqual(result.document["check"], "regex_match($process.name, '[sS][vV][cC]')")
         self.assertEqual(result.document["parse|message"], ['user=<user.name>'])
+
+
+class ThirdReviewFixTest(unittest.TestCase):
+    """The four findings from the second external retest (Ripdiegozz, v0.1.3).
+
+    Every one was reproduced on the stock 4.14 ruleset before it was changed:
+    59 converted decoders compared ``$process.name`` with an OS_Match value
+    such as ``^sshd``, 98 asset names were written more than once (1016
+    documents), 85 converted decoders hung off a decoder that needs manual
+    work, and the stock nginx rules carried a literal ``[crit]`` that came out
+    as a character class.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.decoders_out = tempfile.mkdtemp(prefix="wazuh5-migrate-names-")
+        cls.decoders_proc = run(
+            "--decoders",
+            os.path.join(FIXTURES, "decodernames"),
+            "--out",
+            cls.decoders_out,
+            "--integration",
+            "names",
+        )
+        with open(
+            os.path.join(cls.decoders_out, "decoders", "decoders.yaml"), encoding="utf-8"
+        ) as handle:
+            cls.decoders_yaml = handle.read()
+        with open(
+            os.path.join(cls.decoders_out, "MIGRATION-REPORT.md"), encoding="utf-8"
+        ) as handle:
+            cls.decoders_report = handle.read()
+        with open(
+            os.path.join(cls.decoders_out, "migration-report.json"), encoding="utf-8"
+        ) as handle:
+            cls.decoders_data = json.load(handle)
+
+        cls.rules_out = tempfile.mkdtemp(prefix="wazuh5-migrate-literals-")
+        cls.rules_proc = run(
+            "--rules",
+            os.path.join(FIXTURES, "ruleliterals"),
+            "--out",
+            cls.rules_out,
+            "--integration",
+            "literals",
+        )
+        with open(os.path.join(cls.rules_out, "rules", "rules.yaml"), encoding="utf-8") as handle:
+            cls.rules_yaml = handle.read()
+        with open(
+            os.path.join(cls.rules_out, "migration-report.json"), encoding="utf-8"
+        ) as handle:
+            cls.rules_data = json.load(handle)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.decoders_out, ignore_errors=True)
+        shutil.rmtree(cls.rules_out, ignore_errors=True)
+
+    @staticmethod
+    def _blocks(text):
+        return [block for block in text.split("---") if block.strip()]
+
+    @staticmethod
+    def _field(block, name):
+        for line in block.splitlines():
+            if line.startswith(name + ":"):
+                return line[len(name) + 1:].strip()
+        return None
+
+    def _rule(self, ident):
+        for item in self.rules_data["results"]:
+            if item["kind"] == "rule" and item["id"] == ident:
+                return item
+        raise AssertionError("%s is not in the report" % ident)
+
+    def _convert(self, xml):
+        from wazuh5_migrate.decoders import DecoderConverter, parse_decoder_file
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "decoders.xml")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write('<decoder name="sample">' + xml + "</decoder>")
+            decoders = parse_decoder_file(path, "decoders.xml")
+        return DecoderConverter(decoders).convert(decoders[0])
+
+    # 1. <program_name> is OS_Match, not a plain string.
+    def test_a_program_name_anchor_becomes_a_prefix_not_a_literal(self):
+        result = self._convert("<program_name>^sshd</program_name>")
+        self.assertEqual(result.status, "converted")
+        self.assertEqual(result.document["check"], "regex_match($process.name, '^[sS][sS][hH][dD]')")
+
+    def test_alternatives_in_a_program_name_stay_alternatives(self):
+        result = self._convert("<program_name>^apache2|^httpd</program_name>")
+        self.assertEqual(
+            result.document["check"],
+            "regex_match($process.name, '^[aA][pP][aA][cC][hH][eE]2') OR "
+            "regex_match($process.name, '^[hH][tT][tT][pP][dD]')",
+        )
+
+    def test_an_unanchored_program_name_is_a_substring_match(self):
+        # OS_Match searched the value, it did not compare it for equality.
+        result = self._convert("<program_name>sshd</program_name>")
+        self.assertEqual(result.document["check"], "regex_match($process.name, '[sS][sS][hH][dD]')")
+
+    def test_a_program_name_keeps_both_anchors(self):
+        result = self._convert("<program_name>^sshd$</program_name>")
+        self.assertEqual(result.document["check"], "regex_match($process.name, '^[sS][sS][hH][dD]$')")
+
+    # 2. Sibling decoders that share a name, and children of a broken decoder.
+    def test_sibling_decoders_get_a_name_of_their_own(self):
+        names = [self._field(block, "name") for block in self._blocks(self.decoders_yaml)]
+        self.assertEqual(
+            names[:3], ["decoder/sibling/0", "decoder/sibling-2/0", "decoder/sibling-3/0"]
+        )
+
+    def test_every_written_decoder_has_a_unique_name_and_id(self):
+        blocks = self._blocks(self.decoders_yaml)
+        names = [self._field(block, "name") for block in blocks]
+        ids = [self._field(block, "id") for block in blocks]
+        self.assertEqual(len(names), len(set(names)), names)
+        self.assertEqual(len(ids), len(set(ids)), ids)
+
+    def test_a_renamed_sibling_keeps_its_parent(self):
+        block = [b for b in self._blocks(self.decoders_yaml) if "decoder/sibling-2/0" in b][0]
+        self.assertIn("parents:\n  - decoder/sibling/0", block)
+
+    def test_the_report_says_which_decoder_was_renamed(self):
+        self.assertIn("already uses the name 'sibling'", self.decoders_report)
+        self.assertIn("written as 'sibling-2'", self.decoders_report)
+
+    def test_a_child_of_a_decoder_that_needs_work_is_disabled(self):
+        block = [b for b in self._blocks(self.decoders_yaml) if "decoder/broken-child/0" in b][0]
+        self.assertIn("enabled: false", block)
+        # A disabled decoder cannot be a parent, so the child hangs off the root
+        # until the parent is fixed.
+        self.assertIn("parents:\n  - decoder/names-root/0", block)
+        self.assertNotIn("decoder/broken-parent/0", block.split("parents:")[1])
+
+    def test_the_report_says_the_parent_has_to_be_fixed_first(self):
+        item = [
+            result
+            for result in self.decoders_data["results"]
+            if result["id"] == "broken-child"
+        ][0]
+        self.assertEqual(item["status"], "needs_manual_work")
+        self.assertIn("parent decoder(s) 'broken-parent' need manual work", item["reasons"][0])
+        self.assertIn("move this decoder back under it", item["reasons"][0])
+
+    def test_no_enabled_decoder_hangs_off_a_disabled_one(self):
+        blocks = self._blocks(self.decoders_yaml)
+        disabled = {
+            self._field(block, "name")
+            for block in blocks
+            if self._field(block, "enabled") == "false"
+        }
+        for block in blocks:
+            if self._field(block, "enabled") != "true":
+                continue
+            parents = block.split("parents:")[1].split("check:")[0].split("parse|")[0]
+            for name in disabled:
+                self.assertNotIn(name, parents, block[:200])
+
+    # 3. Characters that are literal in 4.x and syntax in Sigma or PCRE2.
+    def test_a_literal_bracket_in_a_match_stays_literal(self):
+        # Sigma does not read [ ] as syntax, and the wildcard path escapes them.
+        self.assertIn("message|contains: '[crit]'", self.rules_yaml)
+
+    def test_a_literal_bracket_in_osregex_is_escaped(self):
+        # OS_Regex has no character classes, so [crit] there is five characters.
+        self.assertIn(r"message|re: '^[^ ]+ [^ ]+ \[crit\]'", self.rules_yaml)
+
+    def test_a_wildcard_in_a_match_is_escaped_for_sigma(self):
+        # <match> is OS_Match: * and ? are literal there, wildcards in Sigma.
+        self.assertIn(r"message|contains: 'asterisk\* and question\?'", self.rules_yaml)
+
+    def test_a_parenthesis_in_a_match_is_left_alone(self):
+        self.assertIn(
+            "message|contains: 'failed (2: No such file or directory)'", self.rules_yaml
+        )
+
+    def test_the_report_says_the_wildcards_were_escaped(self):
+        item = self._rule("95002")
+        self.assertTrue(
+            any("escaped" in note and "literal" in note for note in item["notes"]), item["notes"]
+        )
+
+    def test_a_typed_match_becomes_a_regex(self):
+        # <match type="pcre2"> is a pattern, not OS_Match text.
+        self.assertIn("message|re|i: update access record.+allowed", self.rules_yaml)
+
+    def test_a_typed_named_element_becomes_a_regex_on_its_field(self):
+        self.assertIn("url.original|re: winsxs.*aspnet_webadmin", self.rules_yaml)
+
+    def test_a_look_around_is_reported_instead_of_written(self):
+        # 5.x refuses a rule with an inline group, so writing one would only
+        # move the failure to import time.
+        item = self._rule("95008")
+        self.assertEqual(item["status"], "needs_manual_work")
+        self.assertIn("inline group", item["reasons"][0])
 
 
 if __name__ == "__main__":

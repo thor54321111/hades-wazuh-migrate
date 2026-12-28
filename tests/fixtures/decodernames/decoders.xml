@@ -1,0 +1,32 @@
+<!-- Three shapes a real 4.x ruleset has and a 5.x space refuses as written:
+
+     1. sibling decoders that share a name (stock 4.x ships 59 called
+        checkpoint-smart1), which 5.x refuses because an asset name and its id
+        have to be unique;
+     2. a decoder whose parent needs manual work, because a disabled decoder
+        cannot be a parent. -->
+<decoder name="sibling">
+  <prematch>^sibling=</prematch>
+</decoder>
+
+<decoder name="sibling">
+  <parent>sibling</parent>
+  <regex>^sibling=(\S+)$</regex>
+  <order>user</order>
+</decoder>
+
+<decoder name="sibling">
+  <parent>sibling</parent>
+  <regex>^sibling=(\S+) (\S+)$</regex>
+  <order>user, action</order>
+</decoder>
+
+<decoder name="broken-parent">
+  <prematch>^broken \d+ \S+ (x|y)</prematch>
+</decoder>
+
+<decoder name="broken-child">
+  <parent>broken-parent</parent>
+  <regex>^broken (\S+)$</regex>
+  <order>action</order>
+</decoder>

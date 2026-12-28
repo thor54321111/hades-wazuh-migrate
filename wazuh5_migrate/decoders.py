@@ -159,6 +159,10 @@ class Decoder4x:
     children: List[Tuple[str, Dict[str, str], str]] = field(default_factory=list)
     source: str = ""
     line: int = 0
+    #: The name the 5.x asset is written under. It is the 4.x name unless
+    #: another decoder in the same scan already uses it: 4.x allows sibling
+    #: decoders that share a name, 5.x does not (see DecoderConverter).
+    asset_name: str = ""
 
     def first(self, tag: str) -> Optional[str]:
         for child_tag, _attrib, text in self.children:
@@ -337,6 +341,15 @@ class DecoderConverter:
         self.decoders = decoders
         self.stable_ids = stable_ids
         self.names = {decoder.name for decoder in decoders}
+        #: 4.x name -> the asset name of the first decoder with that name. A
+        #: child that names a parent attaches to that node, which in 4.x holds
+        #: every sibling of that name.
+        self.primary: Dict[str, str] = {}
+        self._assign_asset_names(decoders)
+        #: Asset names of the decoders that ended up needing manual work. A
+        #: disabled decoder cannot be a parent, so convert_all() fills this in
+        #: between its two passes and the children are re-converted.
+        self.disabled: set = set()
         #: Name of the root decoder this run writes. A decoder with no 4.x
         #: ``<parent>`` hangs off it, so the tree has one entry point that is
         #: actually connected to the decoders below it.
@@ -347,9 +360,41 @@ class DecoderConverter:
         if field_map:
             self.field_map.update(field_map)
 
+    def _assign_asset_names(self, decoders: List[Decoder4x]) -> None:
+        """Give every decoder a unique 5.x asset name.
+
+        4.x lets sibling decoders share a name: stock 4.x ships 59 decoders
+        called ``checkpoint-smart1``, one that matches the header and 58 that
+        parse fields out of it. 5.x names assets and their ids, so a second
+        document with the same name is refused at promotion. The first decoder
+        with a name keeps it, which keeps its id and every child's parent
+        reference stable, and the later ones get ``-2``, ``-3`` and so on.
+        """
+
+        taken = set()
+        counts: Dict[str, int] = {}
+        for decoder in decoders:
+            name = decoder.name
+            if not name:
+                continue
+            counts[name] = counts.get(name, 0) + 1
+            candidate = name if counts[name] == 1 else "%s-%d" % (name, counts[name])
+            # A suffix that is a real 4.x decoder name would collide with it.
+            while candidate in taken or (candidate in self.names and candidate != name):
+                counts[name] += 1
+                candidate = "%s-%d" % (name, counts[name])
+            taken.add(candidate)
+            decoder.asset_name = candidate
+            self.primary.setdefault(name, candidate)
+
     def _uuid(self, decoder: Decoder4x) -> str:
         if self.stable_ids:
-            return str(uuid.uuid5(uuid.NAMESPACE_URL, "hades-wazuh-migrate:decoder:%s:%s" % (decoder.source, decoder.name)))
+            return str(
+                uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    "hades-wazuh-migrate:decoder:%s:%s" % (decoder.source, decoder.asset_name or decoder.name),
+                )
+            )
         return str(uuid.uuid4())
 
     def convert(self, decoder: Decoder4x) -> Result:
@@ -386,7 +431,7 @@ class DecoderConverter:
             )
 
         document: Dict[str, object] = {
-            "name": "decoder/%s/0" % name,
+            "name": "decoder/%s/0" % (decoder.asset_name or name),
             "id": self._uuid(decoder),
             "enabled": True,
             "metadata": {
@@ -397,13 +442,26 @@ class DecoderConverter:
             },
         }
 
+        if decoder.asset_name and decoder.asset_name != name:
+            notes.append(
+                "another decoder in the scan already uses the name %r: 4.x allows sibling decoders "
+                "that share a name, and 5.x refuses two assets with the same name or id at "
+                "promotion. This one is written as %r; decoders that name %r as a parent attach to "
+                "the first one, decoder/%s/0"
+                % (name, decoder.asset_name, name, self.primary[name])
+            )
+
         parents = decoder.texts("parent")
         targets: List[str] = []
         stock_parents: List[str] = []
+        blocked_parents: List[str] = []
         for parent in parents:
-            if parent in self.names:
-                target = "decoder/%s/0" % parent
-                if target not in targets:
+            if parent in self.primary:
+                target = "decoder/%s/0" % self.primary[parent]
+                if target in self.disabled:
+                    if parent not in blocked_parents:
+                        blocked_parents.append(parent)
+                elif target not in targets:
                     targets.append(target)
             elif parent not in stock_parents:
                 stock_parents.append(parent)
@@ -429,16 +487,26 @@ class DecoderConverter:
             document["parents"] = targets
 
         regex = decoder.first("regex")
-        program_name = decoder.first("program_name")
+        # <program_name> is OS_Match, so its value is not a plain string: ``^sshd``
+        # is an anchored prefix and ``a|b`` is an alternation. Writing the text
+        # into an equality check made the decoder look for the literal
+        # ``^sshd`` and never run (59 of the 262 decoders converted from the
+        # stock 4.x ruleset). It goes through the same converter as a prematch.
+        program_check = (
+            _filter_check(decoder, "program_name", "osmatch", "process.name", problems)
+            if decoder.attribs("program_name")
+            else None
+        )
+        message_check = None
         if not regex and decoder.attribs("prematch"):
             message_check = _filter_check(decoder, "prematch", "osregex", "message", problems)
-            program_check = _filter_check(decoder, "program_name", "osmatch", "process.name", problems)
-            if message_check and program_check:
+        if not problems:
+            if program_check and message_check:
                 document["check"] = "(%s) AND (%s)" % (program_check, message_check)
-            elif message_check and not problems:
+            elif program_check:
+                document["check"] = program_check
+            elif message_check:
                 document["check"] = message_check
-        elif program_name:
-            document["check"] = "$process.name == '%s'" % program_name.replace("'", "")
 
         parse_lines: List[str] = []
         prematch = decoder.first("prematch")
@@ -511,6 +579,23 @@ class DecoderConverter:
                 "and let the integration's category pick the index" % decoder.first("type")
             )
 
+        if blocked_parents:
+            message = (
+                "parent decoder(s) %s need manual work, and a disabled decoder cannot be a parent: "
+                "5.x refuses a decoder that hangs off one. Finish %s first, then move this decoder "
+                "back under it. Until then it is attached to the root decoder"
+                % (
+                    ", ".join(repr(parent) for parent in blocked_parents),
+                    "them" if len(blocked_parents) > 1 else "it",
+                )
+            )
+            if problems:
+                # Already reported for its own reasons: the parent is one more thing to fix,
+                # not the reason this decoder is disabled.
+                notes.append(message)
+            else:
+                problems.append(message + ", and it is disabled so it cannot fire")
+
         status = NEEDS_WORK if problems else CONVERTED
         if status == NEEDS_WORK:
             document["enabled"] = False
@@ -525,6 +610,27 @@ class DecoderConverter:
             notes=notes,
             document=document,
         )
+
+    def convert_all(self) -> List[Result]:
+        """Convert every decoder, then redo the ones whose parent needs work.
+
+        A 5.x space refuses a decoder that hangs off a disabled one, and a
+        parent's status is only known once the parent has been converted. So
+        the run takes two passes: the first converts everything and records the
+        decoders that need manual work, the second re-converts with that set in
+        hand so a child of a broken decoder is reported and disabled instead of
+        being written as a child of an asset that cannot load.
+        """
+
+        results = [self.convert(decoder) for decoder in self.decoders]
+        self.disabled = {
+            result.document["name"]
+            for result in results
+            if result.document is not None and result.document.get("enabled") is False
+        }
+        if not self.disabled:
+            return results
+        return [self.convert(decoder) for decoder in self.decoders]
 
     def _expression(
         self,

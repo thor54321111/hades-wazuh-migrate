@@ -1,0 +1,45 @@
+<!-- Characters that are literal in 4.x and syntax in Sigma or in PCRE2, which
+     a converted rule has to keep literal: the nginx stock rules carry a
+     literal [crit], stock <match> values carry * and ?, and stock ships
+     <match type="pcre2"> and <url type="pcre2"> whose value is a pattern. -->
+<group name="literals,web,">
+  <rule id="95001" level="5">
+    <match>failed (2: No such file or directory)</match>
+    <description>Parenthesised literal in a match.</description>
+  </rule>
+
+  <rule id="95002" level="5">
+    <match>asterisk* and question?</match>
+    <description>Literal wildcard characters in a match.</description>
+  </rule>
+
+  <rule id="95003" level="5">
+    <match>[crit]</match>
+    <description>Literal brackets in a match.</description>
+  </rule>
+
+  <rule id="95004" level="5">
+    <regex>^\S+ \S+ [crit] </regex>
+    <description>Brackets are literal in OS_Regex.</description>
+  </rule>
+
+  <rule id="95005" level="5">
+    <match type="pcre2">(?i)update access record.+allowed</match>
+    <description>Typed match.</description>
+  </rule>
+
+  <rule id="95006" level="5">
+    <url type="pcre2">winsxs.*aspnet_webadmin</url>
+    <description>Typed named element.</description>
+  </rule>
+
+  <rule id="95007" level="5">
+    <match>no hostkey alg [preauth]</match>
+    <description>Brackets stay readable.</description>
+  </rule>
+
+  <rule id="95008" level="5">
+    <match type="pcre2">^(?=.*admin).*login</match>
+    <description>A look-around, which 5.x refuses.</description>
+  </rule>
+</group>

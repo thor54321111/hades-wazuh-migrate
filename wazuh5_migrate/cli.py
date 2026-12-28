@@ -202,8 +202,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 field_map=field_map,
                 root_name=root_decoder_name(args.integration),
             )
-            for decoder in decoders:
-                results.append(decoder_converter.convert(decoder))
+            results.extend(decoder_converter.convert_all())
 
         # A space is loaded into the Engine through one root decoder, so the run
         # always writes one and the report says to set it as the space's root.

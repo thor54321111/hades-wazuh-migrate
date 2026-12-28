@@ -123,8 +123,17 @@ OSREGEX_ESCAPES = {
 OSREGEX_LITERAL_ESCAPES = set("$()\\|<")
 
 #: Characters that make an OS_Regex pattern something other than plain text.
-#: A bare dot is not one of them: in OS_Regex ``.`` is a literal dot.
-_OSREGEX_SYNTAX = set("\\^$|()[]*+?{}")
+#: The 4.x regex syntax page lists ``^``, ``$`` and ``|`` as the special
+#: characters, ``*`` and ``+`` as modifiers of a backslash expression, and
+#: nothing else: ``[``, ``]``, ``?`` and braces are ordinary characters there.
+#: Reading them as syntax (as this tool used to) turned nginx's literal
+#: ``[crit]`` into a PCRE2 character class, so the rule matched unrelated
+#: events. A bare dot is not syntax either: in OS_Regex ``.`` is a literal dot.
+_OSREGEX_SYNTAX = set("\\^$|()*+")
+
+#: Characters that are literal in OS_Regex but syntax in PCRE2, so the
+#: translation has to escape them. Braces are here for the same reason.
+_OSREGEX_PCRE_LITERALS = set("[]?{}")
 
 
 def osregex_to_pcre(pattern: str) -> Tuple[Optional[str], List[str]]:
@@ -160,11 +169,11 @@ def osregex_to_pcre(pattern: str) -> Tuple[Optional[str], List[str]]:
                 return None, problems
             index += 2
             continue
-        if char == "{" or char == "}":
-            # OS_Regex has no repetition braces (the syntax table lists only
-            # ``+`` and ``*``), so a brace is a literal there. PCRE2 reads it as
-            # a quantifier and the Indexer's Java engine refuses the pattern
-            # outright, so the literal brace is escaped.
+        if char in _OSREGEX_PCRE_LITERALS:
+            # ``[``, ``]``, ``?`` and braces are literal in OS_Regex (it has no
+            # character classes, no ``?`` quantifier and no repetition
+            # braces), but PCRE2 reads them as syntax: a literal ``[crit]``
+            # became a class matching one of c, r, i, t, which widens the rule.
             out.append("\\" + char)
             index += 1
             continue
@@ -172,6 +181,25 @@ def osregex_to_pcre(pattern: str) -> Tuple[Optional[str], List[str]]:
         out.append("\\." if char == "." else char)
         index += 1
     return "".join(out), problems
+
+
+def sigma_literal(text: str) -> str:
+    """Escape the characters Sigma reads as wildcards inside a plain value.
+
+    Sigma treats ``*`` and ``?`` as wildcards in any string value, and a
+    backslash as the escape character, so a 4.x literal that contains one of
+    them has to be escaped or the rule matches unrelated events: OS_Match (the
+    matcher behind ``<match>``, ``<program_name>`` and ``|osmatch`` fields) has
+    no wildcards at all, so ``failed*`` there means the five characters.
+    """
+
+    out: List[str] = []
+    for char in text:
+        if char in "*?\\":
+            out.append("\\" + char)
+        else:
+            out.append(char)
+    return "".join(out)
 
 
 def strip_empty_alternatives(pattern: str) -> Tuple[str, int]:
@@ -539,23 +567,66 @@ class RuleConverter:
         matches whatever its case.
         """
 
+        modifier = "re"
         if pattern.startswith("(?i)"):
-            return pattern[4:], "re|i"
+            pattern = pattern[4:]
+            modifier = "re|i"
+        # A second inline group further in is refused too: the leading (?i) is
+        # the only one this tool can express, and 5.x rejects a pattern that
+        # still carries (?:, (?= or (?< anywhere when the rule is created.
         if "(?" in pattern:
             problems.append(
                 "the %s pattern %r contains an inline group, which 5.x refuses when the rule is "
-                "created; use the re|i flag instead of (?i) and a plain group instead of (?:"
-                % (label, pattern)
+                "created; use the re|i flag instead of (?i) and a plain group instead of (?:, and "
+                "rewrite a look-around by hand" % (label, pattern)
             )
             return None
-        return pattern, "re"
+        return pattern, modifier
+
+    def _typed_pattern_condition(
+        self, tag: str, kind: str, text: str, negate: bool, problems: List[str], notes: List[str]
+    ) -> List[Cond]:
+        """A ``<match>`` or ``<regex>`` that names its own matcher with ``type``.
+
+        Stock 4.x ships nine ``<match type="pcre2">`` and five
+        ``<regex type="pcre2">`` elements. Their value is a PCRE2 pattern, not
+        OS_Match text or OS_Regex: reading one as the other turns
+        ``(?i)update access record`` into a literal string that never matches.
+        """
+
+        label = "4.x <%s type=%r>" % (tag, kind)
+        if kind != "pcre2":
+            problems.append(
+                "%s uses a matcher this tool does not convert; write the condition by hand" % label
+            )
+            return []
+        flagged = self._inline_group(text, problems, label)
+        if flagged is None:
+            return []
+        pattern, modifier = flagged
+        if not self._java_compatible(pattern, label, problems):
+            return []
+        if modifier != "re":
+            notes.append(
+                "the inline (?i) group in %s was replaced by the re|i flag, which 5.x accepts" % label
+            )
+        notes.append(
+            "%s ran as a PCRE2 search over the raw log; it became message|%s, so check the pattern "
+            "with logtest" % (label, modifier)
+        )
+        return [Cond("message|" + modifier, pattern, negate, "text")]
 
     def _text_condition(
         self, tag: str, attrib: Dict[str, str], text: str, problems: List[str], notes: List[str]
     ) -> List[Cond]:
         negate = attrib.get("negate", "no").strip().lower() in {"yes", "true", "1"}
+        kind = (attrib.get("type") or "").strip().lower()
         if tag == "match":
-            return self._match_conditions(text, negate, notes)
+            if not kind or kind == "osmatch":
+                return self._match_conditions(text, negate, notes)
+            return self._typed_pattern_condition(tag, kind, text, negate, problems, notes)
+        if kind and kind != "osregex":
+            return self._typed_pattern_condition(tag, kind, text, negate, problems, notes)
 
         # <regex> was OS_Regex against the raw log, and OS_Regex is not PCRE2.
         if _literal_text(text) is not None:
@@ -563,7 +634,7 @@ class RuleConverter:
                 "4.x <regex> %r contained no OS_Regex syntax, so it became message|contains "
                 "instead of a regular expression" % text
             )
-            return [Cond("message|contains", text, negate, "text")]
+            return [Cond("message|contains", sigma_literal(text), negate, "text")]
         pattern = self._osregex_pattern(text, problems, notes, "4.x <regex>")
         if pattern is None:
             return []
@@ -576,7 +647,7 @@ class RuleConverter:
                 "after translation the OS_Regex pattern %r is plain text, so it became "
                 "message|contains" % text
             )
-            return [Cond("message|contains", pattern, negate, "text")]
+            return [Cond("message|contains", sigma_literal(pattern), negate, "text")]
         if modifier != "re":
             notes.append(
                 "the inline (?i) group in the 4.x <regex> pattern was replaced by the re|i flag, "
@@ -604,7 +675,13 @@ class RuleConverter:
             kind, body = match_anchor(value)
             key = MATCH_KEYS[kind]
             kinds[key] = kind
-            grouped.setdefault(key, []).append(body)
+            grouped.setdefault(key, []).append(sigma_literal(body))
+        escaped = [value for value in alternatives if sigma_literal(value) != value]
+        if escaped:
+            notes.append(
+                "4.x <match> has no wildcards, so the * and ? in %s are literal; they were escaped "
+                "so Sigma reads them the same way" % ", ".join(repr(value) for value in escaped)
+            )
         if len(kinds) > 1:
             notes.append(
                 "4.x <match> %r mixes anchored and plain alternatives; each group became its own "
@@ -656,6 +733,36 @@ class RuleConverter:
             )
             return []
         negate = attrib.get("negate", "no").strip().lower() in {"yes", "true", "1"}
+        # A named element is OS_Match unless it says otherwise, and stock 4.x
+        # ships <action type="pcre2">, <url type="pcre2"> and <match
+        # type="pcre2">. Their value is a PCRE2 pattern: splitting it on "|"
+        # or reading its * and ? as text turns a working rule into a string
+        # that never matches.
+        kind = (attrib.get("type") or "").strip().lower()
+        if kind and kind != "osmatch":
+            if kind != "pcre2":
+                problems.append(
+                    "4.x <%s type=%r> uses a matcher this tool does not convert; write the "
+                    "condition by hand" % (tag, kind)
+                )
+                return []
+            label = "4.x <%s type=pcre2>" % tag
+            flagged = self._inline_group(text, problems, label)
+            if flagged is None:
+                return []
+            pattern, modifier = flagged
+            if not self._java_compatible(pattern, label, problems):
+                return []
+            if modifier != "re":
+                notes.append(
+                    "the inline (?i) group in %s was replaced by the re|i flag, which 5.x accepts"
+                    % label
+                )
+            notes.append(
+                "%s ran as a PCRE2 search over the decoded field; it became %s|%s, so check the "
+                "pattern with logtest" % (label, target, modifier)
+            )
+            return [Cond(target + "|" + modifier, pattern, negate, pool)]
         alternatives: List[str] = []
         for part in text.split("|"):
             alternatives.extend([item for item in part.split(",") if item.strip()])
@@ -676,7 +783,14 @@ class RuleConverter:
             kind, body = match_anchor(value.strip())
             key = target if kind in ("contains", "exact") else target + "|" + kind
             kinds[key] = kind
-            grouped.setdefault(key, []).append(body)
+            grouped.setdefault(key, []).append(sigma_literal(body))
+        escaped = [value for value in alternatives if sigma_literal(value.strip()) != value.strip()]
+        if escaped:
+            notes.append(
+                "4.x <%s> is OS_Match, which has no wildcards, so the * and ? in %s are literal; "
+                "they were escaped so Sigma reads them the same way"
+                % (tag, ", ".join(repr(value) for value in escaped))
+            )
         anchored = sorted(kind for kind in kinds.values() if kind in ("startswith", "endswith"))
         if anchored:
             notes.append(
@@ -724,9 +838,11 @@ class RuleConverter:
             return Cond(target + "|cidr", text, negate)
         if kind == "osmatch":
             notes.append(
-                "field %r used 4.x osmatch, which ignored case; contains does not" % name
+                "field %r used 4.x osmatch, which ignored case and has no wildcards; contains "
+                "does not ignore case, and a * or ? in the value was escaped so it stays literal"
+                % name
             )
-            return Cond(target + "|contains", text, negate)
+            return Cond(target + "|contains", sigma_literal(text), negate)
         label = "field %r" % name
         pattern = text
         if kind != "pcre2":
